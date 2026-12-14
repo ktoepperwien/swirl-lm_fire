@@ -372,6 +372,51 @@ def _init_fn(
   return states
 
 
+def _init_replicas(
+    params: parameters_lib.SwirlLMParameters,
+    mesh: Mesh,
+    init_fn: InitFn | None,
+) -> list[dict[str, ScalarField] | None]:
+  """Initial states of the replicas on this process's devices, None elsewhere.
+
+  Boundary condition states and caller-distributed states are assembled from
+  every replica, so when any appears the other replicas are built as well.
+
+  Args:
+    params: The simulation parameters.
+    mesh: The device mesh, in data axis order.
+    init_fn: The caller's init function, passed on to `_init_fn`.
+
+  Returns:
+    One state dict per replica, ordered by replica id.
+  """
+  coords = _logical_coordinates(params)
+  shape = mesh.devices.shape
+  local = [
+      replica
+      for replica in range(len(coords))
+      if mesh.devices[np.unravel_index(replica, shape)].process_index
+      == jax.process_index()
+  ]
+  states: list[dict[str, ScalarField] | None] = [None] * len(coords)
+  needs_all = False
+  for replica in local:
+    state = _init_fn(params, coords[replica], customized_init_fn=init_fn)
+    states[replica] = state
+    needs_all = needs_all or any(
+        boundary_condition_utils.is_bc_key(key)
+        or key in params.additional_state_distributors
+        for key in state
+    )
+  if needs_all:
+    for replica, state in enumerate(states):
+      if state is None:
+        states[replica] = _init_fn(
+            params, coords[replica], customized_init_fn=init_fn
+        )
+  return states
+
+
 def _global_shape_for_spec(
     local_shape: Sequence[int],
     spec: P,
@@ -426,7 +471,8 @@ def _assemble_sharded_array(
 
   Args:
     key: The state name, used only for error messages.
-    per_replica_states: One state dict per replica, ordered by replica id.
+    per_replica_states: One state dict per replica, ordered by replica id;
+      None for a replica on another process.
     spec: The partition spec mapping the array's axes onto the mesh.
     mesh: The device mesh.
     computation_shape: The mesh shape, in data axis order.
@@ -438,21 +484,29 @@ def _assemble_sharded_array(
     ValueError: If `key` is missing from some replica, or if replicas sharing
       a shard disagree.
   """
-  missing = [i for i, s in enumerate(per_replica_states) if key not in s]
+  missing = [
+      i
+      for i, s in enumerate(per_replica_states)
+      if s is not None and key not in s
+  ]
   if missing:
     raise ValueError(
         f'State {key!r} was produced by some replicas but not by {missing}. '
         'Every replica must initialize the same set of states.'
     )
 
-  tiles = [s[key] for s in per_replica_states]
-  global_shape = _global_shape_for_spec(np.shape(tiles[0]), spec, mesh)
+  tiles = {
+      i: s[key] for i, s in enumerate(per_replica_states) if s is not None
+  }
+  global_shape = _global_shape_for_spec(
+      np.shape(next(iter(tiles.values()))), spec, mesh
+  )
   sharding = NamedSharding(mesh, spec)
 
   # Replica index -> device, matching the C-order walk over
   # `computation_shape` that `_logical_coordinates` uses.
   replica_of_device = {}
-  for replica in range(len(tiles)):
+  for replica in range(len(per_replica_states)):
     position = np.unravel_index(replica, computation_shape)
     replica_of_device[mesh.devices[position].id] = replica
 
@@ -509,7 +563,7 @@ def _distribute_states(
 
   Args:
     per_replica_states: List of state dicts, one per device, ordered by replica
-      id.
+      id; None for a replica on another process, from `_init_replicas`.
     mesh: The JAX mesh defining device layout.
     grid_params: Optional grid parametrization.
     params: Optional SwirlLMParameters containing custom partition specs and
@@ -518,13 +572,14 @@ def _distribute_states(
   Returns:
     A single state dict of globally-sharded JAX arrays.
   """
-  all_keys = list(dict.fromkeys([k for s in per_replica_states for k in s]))  # pylint: disable=g-complex-comprehension
+  built = [s for s in per_replica_states if s is not None]
+  all_keys = list(dict.fromkeys([k for s in built for k in s]))  # pylint: disable=g-complex-comprehension
   computation_shape = tuple(mesh.shape[name] for name in mesh.axis_names)
 
   global_state: dict[str, jax.Array] = {}
 
   for key in all_keys:
-    sample = next((s[key] for s in per_replica_states if key in s), None)
+    sample = next((s[key] for s in built if key in s), None)
     if sample is None:
       continue
 
@@ -965,7 +1020,8 @@ def run_simulation(
 
   Mirrors TF `solver` + `solver_loop`. Structure:
     - Create JAX mesh from params.cx/cy/cz (if not provided).
-    - Initialize per-device states via `_init_fn` with logical_coordinates.
+    - Initialize the states of this process's replicas via `_init_fn` with
+      logical_coordinates.
     - Distribute states across devices using NamedSharding.
     - Run cycles, each calling `_one_cycle` (JIT + shard_map compiled).
     - IO/checkpointing happens between cycles on host.
@@ -1026,17 +1082,12 @@ def run_simulation(
   if mesh is None:
     mesh = create_mesh(params)
 
-  # Initialize per-device states.
-  coords = _logical_coordinates(params)
-  per_replica_states = []
-  for lc in coords:
-    device_state = _init_fn(params, lc, customized_init_fn=init_fn)
-    per_replica_states.append(device_state)
-
-  # Distribute across devices.
+  # Initialize this process's replicas and distribute them.
+  per_replica_states = _init_replicas(params, mesh, init_fn)
   state = _distribute_states(
       per_replica_states, mesh, params.grid_params, params=params
   )
+  del per_replica_states
 
   # Merge in user-provided additional_states.
   if additional_states is not None:
