@@ -372,6 +372,82 @@ def _init_fn(
   return states
 
 
+def _local_replicas(mesh: Mesh) -> list[int]:
+  """Returns the ids of the replicas whose device belongs to this process.
+
+  Args:
+    mesh: The device mesh, in data axis order.
+
+  Returns:
+    The replica ids, ascending, in the C-order walk over the mesh that
+    `_logical_coordinates` uses.
+  """
+  return [
+      replica
+      for replica, device in enumerate(mesh.devices.flat)
+      if device.process_index == jax.process_index()
+  ]
+
+
+def _init_replicas(
+    params: parameters_lib.SwirlLMParameters,
+    mesh: Mesh,
+    init_fn: InitFn | None,
+) -> list[dict[str, ScalarField] | None]:
+  """Initial states of the replicas on this process's devices, None elsewhere.
+
+  Boundary condition states and caller-distributed states are assembled from
+  every replica, so when any is expected the other replicas are built as well.
+  That is decided from `params`, which every process shares, so that the
+  processes agree on it even when only some replicas produce such a state; the
+  keys the local replicas produce are checked too, for states `params` does not
+  declare.
+
+  Args:
+    params: The simulation parameters.
+    mesh: The device mesh, in data axis order.
+    init_fn: The caller's init function, passed on to `_init_fn`.
+
+  Returns:
+    One state dict per replica, ordered by replica id.
+
+  Raises:
+    ValueError: If the mesh holds no device of this process.
+  """
+  coords = _logical_coordinates(params)
+  local = _local_replicas(mesh)
+  if not local:
+    raise ValueError(
+        f'Process {jax.process_index()} owns none of the {mesh.devices.size} '
+        'devices of the mesh, so it has no replica to initialize and would '
+        'enter the cycle with an empty state. Every process of a '
+        'multi-process run must own at least one device of the mesh.'
+    )
+  states: list[dict[str, ScalarField] | None] = [None] * len(coords)
+  needs_all = bool(params.additional_state_distributors) or any(
+      boundary_condition_utils.is_bc_key(key)
+      for key in (
+          *params.additional_state_keys,
+          *boundary_condition.required_keys(params),
+      )
+  )
+  for replica in local:
+    state = _init_fn(params, coords[replica], customized_init_fn=init_fn)
+    states[replica] = state
+    needs_all = needs_all or any(
+        boundary_condition_utils.is_bc_key(key)
+        or key in params.additional_state_distributors
+        for key in state
+    )
+  if needs_all:
+    for replica, state in enumerate(states):
+      if state is None:
+        states[replica] = _init_fn(
+            params, coords[replica], customized_init_fn=init_fn
+        )
+  return states
+
+
 def _global_shape_for_spec(
     local_shape: Sequence[int],
     spec: P,
@@ -405,9 +481,40 @@ def _global_shape_for_spec(
   return tuple(global_shape)
 
 
+def _require_every_replica(
+    key: str,
+    per_replica_states: Sequence[dict[str, ScalarField] | None],
+) -> list[dict[str, ScalarField]]:
+  """Returns `per_replica_states`, having checked that none is missing.
+
+  Args:
+    key: The state that is assembled from every replica, for the error message.
+    per_replica_states: One state dict per replica, ordered by replica id;
+      None for a replica that was not initialized on this process.
+
+  Returns:
+    The state dicts of all the replicas.
+
+  Raises:
+    ValueError: If any replica was not initialized.
+  """
+  built = [s for s in per_replica_states if s is not None]
+  if len(built) != len(per_replica_states):
+    missing = [i for i, s in enumerate(per_replica_states) if s is None]
+    raise ValueError(
+        f'State {key!r} is assembled from every replica, but replicas '
+        f'{missing} were not initialized on process {jax.process_index()}. '
+        'Declare such a state where every process can see it, in '
+        '`params.additional_state_keys` or '
+        '`params.additional_state_distributors`, so that every process '
+        'initializes all the replicas.'
+    )
+  return built
+
+
 def _assemble_sharded_array(
     key: str,
-    per_replica_states: list[dict[str, ScalarField]],
+    per_replica_states: Sequence[dict[str, ScalarField] | None],
     spec: P,
     mesh: Mesh,
     computation_shape: tuple[int, ...],
@@ -426,7 +533,8 @@ def _assemble_sharded_array(
 
   Args:
     key: The state name, used only for error messages.
-    per_replica_states: One state dict per replica, ordered by replica id.
+    per_replica_states: One state dict per replica, ordered by replica id;
+      None for a replica on another process.
     spec: The partition spec mapping the array's axes onto the mesh.
     mesh: The device mesh.
     computation_shape: The mesh shape, in data axis order.
@@ -438,21 +546,29 @@ def _assemble_sharded_array(
     ValueError: If `key` is missing from some replica, or if replicas sharing
       a shard disagree.
   """
-  missing = [i for i, s in enumerate(per_replica_states) if key not in s]
+  missing = [
+      i
+      for i, s in enumerate(per_replica_states)
+      if s is not None and key not in s
+  ]
   if missing:
     raise ValueError(
         f'State {key!r} was produced by some replicas but not by {missing}. '
         'Every replica must initialize the same set of states.'
     )
 
-  tiles = [s[key] for s in per_replica_states]
-  global_shape = _global_shape_for_spec(np.shape(tiles[0]), spec, mesh)
+  tiles = {
+      i: s[key] for i, s in enumerate(per_replica_states) if s is not None
+  }
+  global_shape = _global_shape_for_spec(
+      np.shape(next(iter(tiles.values()))), spec, mesh
+  )
   sharding = NamedSharding(mesh, spec)
 
   # Replica index -> device, matching the C-order walk over
   # `computation_shape` that `_logical_coordinates` uses.
   replica_of_device = {}
-  for replica in range(len(tiles)):
+  for replica in range(len(per_replica_states)):
     position = np.unravel_index(replica, computation_shape)
     replica_of_device[mesh.devices[position].id] = replica
 
@@ -492,7 +608,7 @@ def _assemble_sharded_array(
 
 
 def _distribute_states(
-    per_replica_states: list[dict[str, ScalarField]],
+    per_replica_states: Sequence[dict[str, ScalarField] | None],
     mesh: Mesh,
     grid_params: gp_lib.GridParametrization | None = None,
     params: parameters_lib.SwirlLMParameters | None = None,
@@ -509,7 +625,7 @@ def _distribute_states(
 
   Args:
     per_replica_states: List of state dicts, one per device, ordered by replica
-      id.
+      id; None for a replica on another process, from `_init_replicas`.
     mesh: The JAX mesh defining device layout.
     grid_params: Optional grid parametrization.
     params: Optional SwirlLMParameters containing custom partition specs and
@@ -518,20 +634,24 @@ def _distribute_states(
   Returns:
     A single state dict of globally-sharded JAX arrays.
   """
-  all_keys = list(dict.fromkeys([k for s in per_replica_states for k in s]))  # pylint: disable=g-complex-comprehension
+  built = [s for s in per_replica_states if s is not None]
+  all_keys = list(dict.fromkeys([k for s in built for k in s]))  # pylint: disable=g-complex-comprehension
   computation_shape = tuple(mesh.shape[name] for name in mesh.axis_names)
 
   global_state: dict[str, jax.Array] = {}
 
   for key in all_keys:
-    sample = next((s[key] for s in per_replica_states if key in s), None)
+    sample = next((s[key] for s in built if key in s), None)
     if sample is None:
       continue
 
     # A caller-supplied distributor takes precedence over everything.
     if params is not None and key in params.additional_state_distributors:
       global_state[key] = params.additional_state_distributors[key](
-          key, per_replica_states, mesh, grid_params
+          key,
+          _require_every_replica(key, per_replica_states),
+          mesh,
+          grid_params,
       )
       continue
 
@@ -540,7 +660,10 @@ def _distribute_states(
     # assembly.
     if boundary_condition_utils.is_bc_key(key):
       global_state[key] = boundary_condition_utils.distribute_bc_state(
-          key, per_replica_states, mesh, grid_params
+          key,
+          _require_every_replica(key, per_replica_states),
+          mesh,
+          grid_params,
       )
       continue
 
@@ -965,7 +1088,8 @@ def run_simulation(
 
   Mirrors TF `solver` + `solver_loop`. Structure:
     - Create JAX mesh from params.cx/cy/cz (if not provided).
-    - Initialize per-device states via `_init_fn` with logical_coordinates.
+    - Initialize the states of this process's replicas via `_init_fn` with
+      logical_coordinates.
     - Distribute states across devices using NamedSharding.
     - Run cycles, each calling `_one_cycle` (JIT + shard_map compiled).
     - IO/checkpointing happens between cycles on host.
@@ -1026,17 +1150,12 @@ def run_simulation(
   if mesh is None:
     mesh = create_mesh(params)
 
-  # Initialize per-device states.
-  coords = _logical_coordinates(params)
-  per_replica_states = []
-  for lc in coords:
-    device_state = _init_fn(params, lc, customized_init_fn=init_fn)
-    per_replica_states.append(device_state)
-
-  # Distribute across devices.
+  # Initialize this process's replicas and distribute them.
+  per_replica_states = _init_replicas(params, mesh, init_fn)
   state = _distribute_states(
       per_replica_states, mesh, params.grid_params, params=params
   )
+  del per_replica_states
 
   # Merge in user-provided additional_states.
   if additional_states is not None:
@@ -1142,17 +1261,19 @@ def run_simulation(
 
       # 1. Preprocess.
       if params.apply_preprocess and params.preprocessing_states_update_fn:
-        ess, add = _process_at_step_id(
-            process_fn=params.preprocessing_states_update_fn,
-            essential_states=ess,
-            additional_states=add,
-            step_id=step_id,
-            process_step_id=params.preprocess_step_id,
-            is_periodic=params.preprocess_periodic,
-        )
+        with jax.named_scope('preprocess'):
+          ess, add = _process_at_step_id(
+              process_fn=params.preprocessing_states_update_fn,
+              essential_states=ess,
+              additional_states=add,
+              step_id=step_id,
+              process_step_id=params.preprocess_step_id,
+              is_periodic=params.preprocess_periodic,
+          )
 
       # 2. Update additional states.
-      add = _update_additional_states(ess, add, step_id, params, mesh)
+      with jax.named_scope('additional_states'):
+        add = _update_additional_states(ess, add, step_id, params, mesh)
 
       # 3. Run one simulation step.
       updated_state = sim.step(ess, add, mesh)
@@ -1173,14 +1294,15 @@ def run_simulation(
         # Split updated_state back into essential/additional.
         ess = _stateless_update_if_present(ess, updated_state)
 
-        ess, add = _process_at_step_id(
-            process_fn=params.postprocessing_states_update_fn,
-            essential_states=ess,
-            additional_states=add,
-            step_id=step_id,
-            process_step_id=params.postprocess_step_id,
-            is_periodic=params.postprocess_periodic,
-        )
+        with jax.named_scope('postprocess'):
+          ess, add = _process_at_step_id(
+              process_fn=params.postprocessing_states_update_fn,
+              essential_states=ess,
+              additional_states=add,
+              step_id=step_id,
+              process_step_id=params.postprocess_step_id,
+              is_periodic=params.postprocess_periodic,
+          )
 
         # Merge back.
         updated_state = _stateless_update_if_present(updated_state, ess)
@@ -1211,11 +1333,12 @@ def run_simulation(
       # per cycle. Checkpointing instead is the wrong instrument by orders of
       # magnitude: resolving a shedding period needs a sample every few tens
       # of steps, and a full checkpoint is tens of megabytes.
-      sample = (
-          jnp.zeros((), jnp.float32)
-          if probe_fn is None
-          else jnp.asarray(probe_fn(new_state), jnp.float32)
-      )
+      with jax.named_scope('probe'):
+        sample = (
+            jnp.zeros((), jnp.float32)
+            if probe_fn is None
+            else jnp.asarray(probe_fn(new_state), jnp.float32)
+        )
       return (new_state, step_id + 1), sample
 
     init_carry = (state, init_step_id)

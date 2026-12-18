@@ -18,6 +18,7 @@ import copy
 import functools
 import itertools
 from typing import Literal
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -506,6 +507,113 @@ def inplace_halo_exchange_1d(
   return arrays
 
 
+def halo_plane_from_bc(
+    array: np.ndarray,
+    bc_face: FaceBoundaryCondition | None,
+    dim: Literal[0, 1, 2],
+    hw: int,
+    sidetype: Literal['low', 'high'],
+    plane: int,
+) -> np.ndarray:
+  """Returns one halo plane on a face of the domain, from its condition.
+
+  Args:
+    array: The array the condition reads. It is not modified, so the caller
+      decides which of its planes have been set already.
+    bc_face: The face boundary condition. If None, the plane is zero.
+    dim: The dimension normal to the face.
+    hw: The width of the halo.
+    sidetype: Whether the face is the low or the high one.
+    plane: The halo plane, counted from the face.
+
+  Returns:
+    The plane, with a size of one along `dim`.
+  """
+  n = array.shape[dim]
+  index = plane if sidetype == 'low' else n - plane - 1
+  slice_3d = get_3d_slice(slice(index, index + 1), dim)
+  if bc_face is None:
+    return np.zeros_like(array[slice_3d])
+  bc_type, bc_value = bc_face
+  if bc_type == BCType.NO_TOUCH:
+    return np.copy(array[slice_3d])
+  if not isinstance(bc_value, float):
+    bc_value = bc_value[plane if sidetype == 'low' else hw - plane - 1]
+  set_face_plane_bc = {
+      BCType.NEUMANN: set_face_neumann_order_1_bc,
+      BCType.NEUMANN_2: set_face_neumann_order_2_bc,
+      BCType.DIRICHLET: set_face_dirichlet_bc,
+      BCType.NONREFLECTING: set_face_dirichlet_bc,
+      BCType.ADDITIVE: set_face_additive_bc,
+  }[bc_type]
+  return set_face_plane_bc(np.copy(array), sidetype, bc_value, dim, plane)[
+      slice_3d
+  ]
+
+
+def inplace_halo_exchange_1d_per_plane(
+    arrays: dict[tuple[int, int, int], np.ndarray],
+    bc_dim: DimBoundaryConditions,
+    dim: Literal[0, 1, 2],
+    mesh_shape: tuple[int, int, int],
+    hw: int,
+    periodic: bool,
+) -> dict[tuple[int, int, int], np.ndarray]:
+  """Performs inplace halo exchange in one dimension, one plane at a time.
+
+  `inplace_halo_exchange_1d` copies each side's halo as one slab of interior
+  planes, which needs at least `hw` of them. This reference holds for any
+  extent: planes are set innermost first, and with fewer than `hw` interior
+  planes the ones sent are halo planes that an earlier plane has set. Every
+  core sets a plane from the arrays as they were before any core set it, the
+  planes of both sides included.
+
+  Args:
+    arrays: A dict of arrays, where the keys are core IDs and the values are the
+      arrays for that core. Refer to `generate_arrays` for detailed explanation.
+    bc_dim: The boundary conditions to set.
+    dim: The dimension to perform halo exchange in.
+    mesh_shape: The shape of the mesh.
+    hw: The width of the halo.
+    periodic: Whether the simulation is periodic.
+
+  Returns:
+    The arrays with inplace halo exchange performed. Format of the return value
+    is the same as the input `arrays`.
+  """
+  for plane in range(hw - 1, -1, -1):
+    before = copy.deepcopy(arrays)
+    for core_id, array in arrays.items():
+      n = array.shape[dim]
+      for sidetype, neighbor_id, on_face, bc_face, sent, received in (
+          (
+              'low',
+              get_predecessor_core_id(core_id, mesh_shape, dim),
+              is_first_core(core_id, mesh_shape, dim),
+              bc_dim[0],
+              n - 2 * hw + plane,
+              plane,
+          ),
+          (
+              'high',
+              get_succesor_core_id(core_id, mesh_shape, dim),
+              is_last_core(core_id, mesh_shape, dim),
+              bc_dim[1],
+              2 * hw - plane - 1,
+              n - plane - 1,
+          ),
+      ):
+        to_slice = get_3d_slice(slice(received, received + 1), dim)
+        if periodic or not on_face:
+          from_slice = get_3d_slice(slice(sent, sent + 1), dim)
+          array[to_slice] = before[neighbor_id][from_slice]
+        else:
+          array[to_slice] = halo_plane_from_bc(
+              before[core_id], bc_face, dim, hw, sidetype, plane
+          )
+  return arrays
+
+
 def validate_arrays(
     np_arrays: dict[tuple[int, int, int], np.ndarray],
     jax_array: jax.Array,
@@ -881,6 +989,103 @@ class HaloExchangeTest(parameterized.TestCase):
           periodic=True,
       )
     validate_arrays(np_arrays_after_he, jax_array, mesh)
+
+  # Per-core extents around `3 * halo_width == n`, the fewest planes whose halo
+  # can be sent as one slab of interior planes: `(halo_width, interior planes)`
+  # with the interior below `halo_width`, where the exchange falls back to one
+  # plane at a time, and equal to it, where the slab takes over.
+  THIN_MESH_SHAPES = ((2, 2, 2), (4, 2, 1), (1, 2, 4))
+  THIN_EXTENTS = ((1, 1), (2, 1), (2, 2), (3, 1), (3, 2), (3, 3))
+
+  def _thin_halo_exchange(
+      self, mesh_shape, halo_width, interior, periodic, boundary_conditions
+  ):
+    """Runs a 3D exchange on `interior` planes per core along every axis.
+
+    Args:
+      mesh_shape: The shape of the mesh.
+      halo_width: The width of the halo.
+      interior: The number of planes per core along every axis, less the halos.
+      periodic: Whether every dimension is periodic.
+      boundary_conditions: The boundary conditions per axis, in data axis order.
+
+    Returns:
+      `(expected, actual, mesh, used_slab)`: the NumPy reference per core, the
+      exchanged JAX array, its mesh, and whether the slab exchange was used.
+    """
+    devices = jax.experimental.mesh_utils.create_device_mesh(mesh_shape)
+    mesh = Mesh(devices, axis_names=tuple(_axis_order))
+    _, np_arrays_with_uniform_halo = generate_arrays(
+        (interior,) * 3, mesh_shape, halo_width, random_seed=101
+    )
+    jax_array = init_distributed_jax_array(np_arrays_with_uniform_halo, mesh)
+
+    he_func_jax = shard_map(
+        functools.partial(
+            halo_exchange.inplace_halo_exchange,
+            axes=self.grid_params.data_axis_order,
+            mesh=mesh,
+            grid_params=self.grid_params,
+            periodic_dims=[periodic] * 3,
+            boundary_conditions=boundary_conditions,
+            halo_width=halo_width,
+        ),
+        mesh=mesh,
+        in_specs=P(*mesh.axis_names),
+        out_specs=P(*mesh.axis_names),
+        check_rep=False,
+    )
+    with mock.patch.object(
+        halo_exchange,
+        '_inplace_halo_exchange_slab',
+        wraps=halo_exchange._inplace_halo_exchange_slab,  # pylint: disable=protected-access
+    ) as slab:
+      jax_array = he_func_jax(jax_array)
+
+    np_arrays_after_he = copy.deepcopy(np_arrays_with_uniform_halo)
+    for i_axis, axis in enumerate(self.grid_params.data_axis_order):
+      np_arrays_after_he = inplace_halo_exchange_1d_per_plane(
+          np_arrays_after_he,
+          bc_dim=(
+              (None, None)
+              if boundary_conditions is None
+              else boundary_conditions[i_axis]
+          ),
+          dim=self.grid_params.get_axis_index(axis),
+          mesh_shape=mesh_shape,
+          hw=halo_width,
+          periodic=periodic,
+      )
+    return np_arrays_after_he, jax_array, mesh, slab.called
+
+  @parameterized.parameters(*itertools.product(THIN_MESH_SHAPES, THIN_EXTENTS))
+  def test_inplace_halo_exchange_3d_thin_scalar_bc(self, mesh_shape, extent):
+    """Tests 3D halo exchange with as few interior planes as halo planes."""
+    halo_width, interior = extent
+    boundary_conditions = (
+        ((BCType.NEUMANN_2, 2.0), (BCType.NEUMANN, 5.0)),
+        ((BCType.NEUMANN, -2.0), (BCType.NEUMANN_2, 3.0)),
+        ((BCType.DIRICHLET, -1.0), (BCType.ADDITIVE, -2.5)),
+    )
+
+    expected, actual, mesh, used_slab = self._thin_halo_exchange(
+        mesh_shape, halo_width, interior, False, boundary_conditions
+    )
+
+    self.assertEqual(used_slab, interior >= halo_width)
+    validate_arrays(expected, actual, mesh)
+
+  @parameterized.parameters(*itertools.product(THIN_MESH_SHAPES, THIN_EXTENTS))
+  def test_inplace_halo_exchange_3d_thin_periodic(self, mesh_shape, extent):
+    """Tests periodic 3D halo exchange with as few interior planes as halos."""
+    halo_width, interior = extent
+
+    expected, actual, mesh, used_slab = self._thin_halo_exchange(
+        mesh_shape, halo_width, interior, True, None
+    )
+
+    self.assertEqual(used_slab, interior >= halo_width)
+    validate_arrays(expected, actual, mesh)
 
   @parameterized.parameters(*HALO_WIDTHS)
   def test_set_halos_to_zero(self, halo_width):
