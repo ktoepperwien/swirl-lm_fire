@@ -396,12 +396,9 @@ def _init_replicas(
 ) -> list[dict[str, ScalarField] | None]:
   """Initial states of the replicas on this process's devices, None elsewhere.
 
-  Boundary condition states and caller-distributed states are assembled from
-  every replica, so when any is expected the other replicas are built as well.
-  That is decided from `params`, which every process shares, so that the
-  processes agree on it even when only some replicas produce such a state; the
-  keys the local replicas produce are checked too, for states `params` does not
-  declare.
+  A caller's distributor is handed every replica, so when one is registered
+  the other replicas are built as well. That is decided from `params`, which
+  every process shares, so that the processes agree on it.
 
   Args:
     params: The simulation parameters.
@@ -424,22 +421,11 @@ def _init_replicas(
         'multi-process run must own at least one device of the mesh.'
     )
   states: list[dict[str, ScalarField] | None] = [None] * len(coords)
-  needs_all = bool(params.additional_state_distributors) or any(
-      boundary_condition_utils.is_bc_key(key)
-      for key in (
-          *params.additional_state_keys,
-          *boundary_condition.required_keys(params),
-      )
-  )
   for replica in local:
-    state = _init_fn(params, coords[replica], customized_init_fn=init_fn)
-    states[replica] = state
-    needs_all = needs_all or any(
-        boundary_condition_utils.is_bc_key(key)
-        or key in params.additional_state_distributors
-        for key in state
+    states[replica] = _init_fn(
+        params, coords[replica], customized_init_fn=init_fn
     )
-  if needs_all:
+  if params.additional_state_distributors:
     for replica, state in enumerate(states):
       if state is None:
         states[replica] = _init_fn(
@@ -504,10 +490,8 @@ def _require_every_replica(
     raise ValueError(
         f'State {key!r} is assembled from every replica, but replicas '
         f'{missing} were not initialized on process {jax.process_index()}. '
-        'Declare such a state where every process can see it, in '
-        '`params.additional_state_keys` or '
-        '`params.additional_state_distributors`, so that every process '
-        'initializes all the replicas.'
+        'Register it in `params.additional_state_distributors`, so that '
+        'every process initializes all the replicas.'
     )
   return built
 
@@ -607,6 +591,58 @@ def _assemble_sharded_array(
   )
 
 
+def _distribute_bc_state(
+    key: str,
+    per_replica_states: Sequence[dict[str, ScalarField] | None],
+    mesh: Mesh,
+    computation_shape: tuple[int, ...],
+    grid_params: gp_lib.GridParametrization | None,
+) -> jax.Array:
+  """Assembles a boundary condition state from this process's replicas.
+
+  Every device along the face normal holds the face replica's planes. Each
+  replica's tile is placed as for a 3D field, then the face replica's slab is
+  copied along the normal axis.
+
+  Args:
+    key: The boundary condition key, e.g. `bc_u_0_0`.
+    per_replica_states: One state dict per replica, ordered by replica id;
+      None for a replica on another process.
+    mesh: The device mesh.
+    computation_shape: The mesh shape, in data axis order.
+    grid_params: Optional grid parametrization.
+
+  Returns:
+    The state, sharded by `get_bc_partition_spec`.
+
+  Raises:
+    ValueError: If `key` is not a valid boundary condition key.
+  """
+  info = boundary_condition_utils.parse_bc_key(key)
+  if info is None:
+    raise ValueError(f'{key} is not a valid boundary condition key.')
+  _, dim, face = info
+  if grid_params is not None:
+    order = list(grid_params.data_axis_order)
+  elif all(a in ('x', 'y', 'z') for a in mesh.axis_names):
+    order = list(mesh.axis_names)
+  else:
+    order = ['z', 'x', 'y']
+  axis = order.index(('x', 'y', 'z')[dim])
+
+  tiles = _assemble_sharded_array(
+      key, per_replica_states, P(*mesh.axis_names), mesh, computation_shape
+  )
+  depth = tiles.shape[axis] // mesh.shape[mesh.axis_names[axis]]
+  start = 0 if face == 0 else tiles.shape[axis] - depth
+  spec = boundary_condition_utils.get_bc_partition_spec(key, mesh, grid_params)
+  face_slab = jax.jit(
+      lambda t: jax.lax.slice_in_dim(t, start, start + depth, axis=axis),
+      out_shardings=NamedSharding(mesh, spec),
+  )
+  return face_slab(tiles)
+
+
 def _distribute_states(
     per_replica_states: Sequence[dict[str, ScalarField] | None],
     mesh: Mesh,
@@ -635,7 +671,9 @@ def _distribute_states(
     A single state dict of globally-sharded JAX arrays.
   """
   built = [s for s in per_replica_states if s is not None]
-  all_keys = list(dict.fromkeys([k for s in built for k in s]))  # pylint: disable=g-complex-comprehension
+  # Sorted: boundary condition states are assembled with a collective, which
+  # every process has to enter in the same order.
+  all_keys = sorted({k for s in built for k in s})  # pylint: disable=g-complex-comprehension
   computation_shape = tuple(mesh.shape[name] for name in mesh.axis_names)
 
   global_state: dict[str, jax.Array] = {}
@@ -656,14 +694,10 @@ def _distribute_states(
       continue
 
     # Boundary condition states are not a plain tile placement: only the
-    # replicas on the target face contribute, so they keep their own
-    # assembly.
+    # replicas on the target face contribute.
     if boundary_condition_utils.is_bc_key(key):
-      global_state[key] = boundary_condition_utils.distribute_bc_state(
-          key,
-          _require_every_replica(key, per_replica_states),
-          mesh,
-          grid_params,
+      global_state[key] = _distribute_bc_state(
+          key, per_replica_states, mesh, computation_shape, grid_params
       )
       continue
 
